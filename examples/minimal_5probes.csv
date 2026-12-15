@@ -1,0 +1,11 @@
+task_id,variant,passed,t_e2e_s
+1,step_by_step,1,98.79
+1,batched,1,52.87
+121,step_by_step,1,134.22
+121,batched,1,72.15
+122,step_by_step,1,82.14
+122,batched,1,50.71
+2,step_by_step,0,56.58
+2,batched,1,49.61
+61,step_by_step,1,105.84
+61,batched,1,75.96
