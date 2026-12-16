@@ -6,7 +6,18 @@
 
 Calling several tools in one turn can save round trips to the model. But a reasoning agent may spend that time thinking longer, calling unnecessary tools, or retrying failed steps. Even a successful run can hide a drop in first-attempt accuracy.
 
-`parallel-tool-call-paradox` is a **single-file, zero-dependency** CLI and Python library (Python 3.9+). It compares two strategies on the same tasks, breaks down where the time went, and checks whether the faster strategy preserves the pass rate.
+`parallel-tool-call-paradox` is a **single-file, zero-dependency** CLI and Python library (Python 3.9+). Start with one column of request times, compare two production windows, or evaluate two strategies on the same tasks to check whether a speedup preserves the pass rate.
+
+## Choose a command
+
+| Data available | Command | Minimum fields per row | Question |
+| --- | --- | --- | --- |
+| One request log | `profile` | `t_e2e_s` | How slow is a typical request? How often do requests exceed a latency target? |
+| Two logs with different requests or sample sizes | `compare before.csv after.csv` | `t_e2e_s` | Did the median, tail latency or pass rate change after a rollout? |
+| Two strategies in one log, without matching tasks | `compare runs.csv` | `variant`, `t_e2e_s` | How do their latency distributions differ? |
+| Both strategies ran on the same tasks | `validate`, `ledger`, `decide`, `simulate` | `task_id`, `variant`, `passed`, `t_e2e_s` | How much time did we save per task? Should we switch strategies? |
+
+All commands accept CSV and JSONL and support `--json` output. Only requests with an outcome contribute to the pass rate.
 
 ## What you can compare
 
@@ -19,7 +30,9 @@ Calling several tools in one turn can save round trips to the model. But a reaso
 ## Features
 
 - **Zero external dependencies**: copy `agent_call_probe.py` directly into any repository.
-- **Minimal 4-field input**: works out of the box with just `task_id, variant, passed, t_e2e_s` (CSV or JSONL), while automatically unlocking deeper diagnostics when optional fields are present.
+- **Profile one log** with `profile`. Get the count, mean, P50, P90, P99 and the number and percentage of requests above a threshold. Optional timings show each stage's mean and share of total time. With `tool_calls`, the report also shows the correlation between tool count and latency.
+- **Compare independent samples** with `compare`. The report flags increases in mean latency, percentiles or the share of slow requests, and drops in pass rate. Workload mix and serving load can also change between windows. The report describes observed differences and makes no causal claim or rollout recommendation.
+- **Evaluate paired runs** with four fields per row and one result per strategy for each task. Additional diagnostic fields enable the checks below.
 - **Exact 4-Bucket Latency Ledger (`ledger` & `validate`)**: verifies additive timing closure ($T_{\text{E2E}} = T_{\text{think}} + T_{\text{non-think-LLM}} + T_{\text{tool}} + T_{\text{retry}}$) and classifies each workload into intuitive physical regimes (`WORK_ELIMINATION`, `PARTIAL_TRANSFER`, `OVER_TRANSFER`, `QUALITY_DROP`, `CAPABILITY_FLOOR`).
 - **Intuitive 3-Gate Pre-Release Decision (`decide`)**: zero hyperparameter tuning—adopts a candidate policy iff on paired probe tasks:
   1. **Gate 1 (Latency)**: paired median latency drops (`median(t_e2e_cand - t_e2e_base) < -min_speedup_s`, default `0.0s`);
@@ -36,6 +49,41 @@ Calling several tools in one turn can save round trips to the model. But a reaso
 git clone https://github.com/yangmmm/parallel-tool-call-paradox.git
 cd parallel-tool-call-paradox
 
+# See how many requests took more than 60 seconds
+python3 agent_call_probe.py profile examples/after.csv --tail-s 60
+
+# Compare different requests in two logs, baseline first
+python3 agent_call_probe.py compare examples/before.csv examples/after.csv
+
+# Select two variants and a workload from a single file
+python3 agent_call_probe.py compare examples/all16_step_vs_batch.jsonl \
+  --baseline step_by_step --candidate batched --group 'TP-Search|GLM-5.3-Flash'
+```
+
+### Read an unpaired comparison
+
+The illustrative logs [before.csv](examples/before.csv) and [after.csv](examples/after.csv) have just one column, `t_e2e_s`. They contain five and seven requests respectively.
+
+| Metric | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Mean | 20 s | 21 s | +5% |
+| P50 | 20 s | 10 s | −50% |
+| P90 | 26.4 s | 42 s | +59.1% |
+| Requests over 60 s | 0/5 | 1/7 | +14.29 percentage points |
+
+**The median halved while P90 rose.** One request in the second log took 87 seconds. With so few observations, inspect that request and collect more data before drawing conclusions about the tail.
+
+- **Counting requests.** Both commands count each valid row, including repeated task IDs. Percentiles use linear interpolation between sorted observations. The tail counts latencies strictly above `--tail-s` (default 60 seconds).
+- **Reading changes.** Deltas are candidate minus baseline. End-to-end means and percentiles also show relative changes when the baseline is nonzero. Rates change in percentage points (`pp`). The P50 delta in `compare` is the difference between two medians. `decide` takes the median of per-task differences.
+- **Selecting variants.** `profile` pools all rows by default. Use `--variant batched` to filter. For one-file `compare`, set both `--baseline` and `--candidate` to choose strategies. With exactly two variants the default order is `step_by_step → batched`, `before → after`, or first appearance for other names. Selection is required for more than two.
+- **Checking workload mix.** Set `group` to a label such as task difficulty. Both commands report overall and per-group results when multiple groups exist. Use `--group` to filter. A group present on just one side retains its statistics without a within-group delta.
+- **Missing data.** Each optional metric carries its observation count. Stage shares divide total stage time by total end-to-end time over the same reporting rows. Missing measurements are excluded. Pearson correlation between `tool_calls` and latency is undefined for fewer than two observations or a constant variable, shown as `—` (`null` in JSON).
+
+The JSON report has `overall` and `groups` sections. Each comparison contains `baseline`, `candidate`, `delta` and `warnings`.
+
+### Run the tests and paired evaluation
+
+```bash
 # 1. Run bundled unit & CLI tests
 python3 -m unittest discover -s tests -v
 
@@ -58,7 +106,7 @@ All subcommands accept `--json` for CI/CD integration.
 
 ## Input Schema (CSV or JSONL)
 
-Only **4 fields** are required per run (duplicate `(group, task_id, variant)` rows keep the latest valid run; rows with `infra_failed: true` are automatically skipped):
+All commands skip rows with `infra_failed=true`. The two request-level commands require finite, non-negative latency. Only paired evaluation requires all four fields below. It keeps the latest valid row per `(group, task_id, variant)` and matches strategies by `(group, task_id)`.
 
 | Field | Type | Description | Accepted Aliases |
 | :--- | :--- | :--- | :--- |
@@ -67,14 +115,14 @@ Only **4 fields** are required per run (duplicate `(group, task_id, variant)` ro
 | `passed` | `bool \| 0/1` | Deterministic pass/fail outcome | `pass`, `verified_pass`, `final_pass`, `solved` |
 | `t_e2e_s` | `float` | Agent end-to-end latency in seconds | `t_agent_e2e_s`, `latency_s` |
 
-Example minimal CSV (`examples/minimal_5probes.csv`):
+An excerpt from the paired example [minimal_5probes.csv](examples/minimal_5probes.csv) follows.
 
 ```csv
 task_id,variant,passed,t_e2e_s
-1,step_by_step,1,164.08
-1,batched,1,132.65
-2,step_by_step,1,173.44
-2,batched,1,128.45
+1,step_by_step,1,98.79
+1,batched,1,52.87
+121,step_by_step,1,134.22
+121,batched,1,72.15
 ```
 
 **Optional diagnostic fields**: `group`, `t_think_s`, `t_non_think_s` (alias `t_action_s`), `t_tool_s`, `t_retry_s`, `llm_calls`, `tool_calls`, `reasoning_tokens`, `completion_tokens`, `first_shot_pass`.
@@ -130,6 +178,11 @@ python3 agent_call_probe.py decide examples/format_ablation_batched.jsonl \
 
 ```python
 import agent_call_probe as acp
+
+stats = acp.profile("examples/after.csv", tail_s=60)
+print(stats["overall"]["p90_s"])
+comparison = acp.compare("examples/before.csv", "examples/after.csv")
+print(comparison["overall"]["delta"], comparison["overall"]["warnings"])
 
 records = acp.load_records(["examples/minimal_5probes.csv"])
 base, cand, paired_by_group = acp.pair_records(

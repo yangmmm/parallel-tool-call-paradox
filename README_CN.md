@@ -6,7 +6,18 @@
 
 在一轮中并行调用多个工具，可以减少与模型往返的次数。但如果模型单轮思考更久、多调了不必要的工具，或在出错后反复重试，省下的时间就可能被抵消，端到端时延甚至会上升。即使任务最终通过，重试也可能掩盖首轮通过率的下降。
 
-`parallel-tool-call-paradox` 是一个**单文件、零第三方依赖**的命令行工具与 Python 库（仅需 Python 3.9+ 标准库）。它对同一组任务的两种策略做配对比较，拆解各环节耗时，帮你在上线前判断新策略能否在保持通过率的同时降低端到端时延。
+`parallel-tool-call-paradox` 是一个**单文件、零第三方依赖**的命令行工具与 Python 库（仅需 Python 3.9+ 标准库）。只用一列耗时数据，就能查看线上请求的时延分布。拿到两批日志后，可以比较上线前后的变化。如果同一批任务都跑过两种策略，还能逐题比较耗时，检查整体通过率是否下降。
+
+## 怎么选命令
+
+| 手头的数据 | 命令 | 每条记录最少需要 | 能回答的问题 |
+| --- | --- | --- | --- |
+| 一批线上请求 | `profile` | `t_e2e_s` | 典型请求有多慢？多少请求超过了时延目标？ |
+| 上线前后各一个文件，任务和样本量可以不同 | `compare before.csv after.csv` | `t_e2e_s` | 中位数、长尾或通过率有变化吗？ |
+| 两种策略的记录在同一个文件里，无需配对 | `compare runs.csv` | `variant`、`t_e2e_s` | 两种策略各自的时延分布如何？ |
+| 同一批任务在两种策略下的结果 | `validate`、`ledger`、`decide`、`simulate` | `task_id`、`variant`、`passed`、`t_e2e_s` | 同一道题能快多少？是否值得切换策略？ |
+
+所有命令都支持 CSV、JSONL 和 `--json` 输出。只有记录了 `passed` 的请求才参与通过率计算。
 
 ## 可以对比哪些策略
 
@@ -20,7 +31,11 @@
 
 - **单文件零依赖**：将 [agent_call_probe.py](agent_call_probe.py) 拷贝到任意项目目录即可运行，不依赖第三方库。
 
-- **最少 4 列数据即可运行**：支持 `.csv` 和 `.jsonl` 格式。只要提供以下 4 个字段，就能完成策略配对对比与切换判断：
+- **单批日志分析（`profile`）** 统计请求数、平均耗时、P50、P90、P99 和超过时延阈值的请求数及占比。提供分阶段耗时后可查看各阶段均值和占比。提供 `tool_calls` 后可查看工具调用次数与端到端耗时的相关性。
+
+- **非配对对比（`compare`）** 分别统计两批请求，再计算差值。平均耗时或分位数上升、慢请求占比增加、通过率下降时会给出提醒。任务难度、流量构成或服务负载变化也会影响结果，单凭这些差异无法确定原因，因此该命令不输出策略切换建议。
+
+- **配对评测需要 4 个字段**。同一任务在两种策略下各有一条记录时，才能逐题比较。
   - `task_id`：题目编号（用于把同一道题的两种策略配对，例如 `1`）
   - `variant`：策略名称（区分原策略与候选策略，例如 `step_by_step` 表示分步、`batched` 表示合批）
   - `passed`：任务是否通过（`1` 或 `true` 表示通过，`0` 或 `false` 表示失败）
@@ -30,11 +45,11 @@
 
   ```csv
   task_id,variant,passed,t_e2e_s
-  1,step_by_step,1,164.08
-  1,batched,1,132.65
+  1,step_by_step,1,98.79
+  1,batched,1,52.87
   ```
 
-  若日志还包含分阶段耗时、工具调用次数或 token 数，工具会自动启用下方的拆解与提醒功能。
+  若日志还包含分阶段耗时、工具调用次数或 token 数，工具会自动启用相应的拆解与提醒功能。
 
 - **拆解端到端耗时，核对各部分是否完整（`validate` 与 `ledger`）**：只看总耗时变化，无法判断时间花在哪个环节。提供细分耗时字段后，工具会将一次运行的总耗时拆为互不重叠的 4 个部分：
   1. **思考耗时（`t_think_s`）**：模型内部思考（`<think>` 阶段）花费的时间；
@@ -68,6 +83,41 @@
 git clone https://github.com/yangmmm/parallel-tool-call-paradox.git
 cd parallel-tool-call-paradox
 
+# 查看一批请求中耗时超过 60 秒的比例
+python3 agent_call_probe.py profile examples/after.csv --tail-s 60
+
+# 对比两批不同的请求。第一个文件是基线，第二个是候选
+python3 agent_call_probe.py compare examples/before.csv examples/after.csv
+
+# 也可以在同一个文件中指定两种策略，按组查看结果
+python3 agent_call_probe.py compare examples/all16_step_vs_batch.jsonl \
+  --baseline step_by_step --candidate batched --group 'TP-Search|GLM-5.3-Flash'
+```
+
+### 如何读非配对结果
+
+[before.csv](examples/before.csv) 和 [after.csv](examples/after.csv) 是两份演示用的单列数据，只包含 `t_e2e_s`。前一批有 5 条请求，后一批有 7 条。
+
+| 指标 | 前一批 | 后一批 | 变化 |
+| --- | ---: | ---: | ---: |
+| 平均耗时 | 20 秒 | 21 秒 | +5% |
+| P50 | 20 秒 | 10 秒 | −50% |
+| P90 | 26.4 秒 | 42 秒 | +59.1% |
+| 超过 60 秒的请求 | 0/5 | 1/7 | +14.29 个百分点 |
+
+**中位数减半，P90 却上升了。** 后一批里有一条请求耗时 87 秒。样本很少，建议先检查这条慢请求，再用更多数据确认趋势。
+
+- **统计口径**  每条有效记录都计入统计，包括重复的任务 ID。分位数在排序后的相邻观测值间线性插值。`--tail-s` 默认 60 秒，只有严格超过阈值的请求才计入长尾。
+- **比较方向**  差值为候选减基线。端到端耗时的均值和分位数同时给出相对变化，基线为零时省略相对变化。占比变化用百分点（`pp`）表示。`compare` 的 P50 差值是两组中位数之差，`decide` 则先逐题相减再取中位数。
+- **单文件选择**  `profile` 默认汇总所有记录，可用 `--variant batched` 筛选。单文件 `compare` 可以用 `--baseline` 和 `--candidate` 指定两种策略。恰好两种时，默认按 `step_by_step → batched`、`before → after` 或其他名称首次出现的顺序比较。超过两种时必须指定。
+- **按任务难度分组**  将简单、复杂等标签写入 `group` 列。存在多个组时，两个命令都会给出总体和各组结果，也可用 `--group` 筛选。只在一侧出现的组保留该侧统计，不计算组内差值。
+- **可选字段**  每项统计都显示有效样本数。某阶段的耗时占比等于记录了该阶段的请求中，阶段总耗时除以端到端总耗时。没有记录的字段不会按零计算。`tool_calls` 与耗时的 Pearson 相关系数在样本不足或任一变量恒定时显示为 `—`（JSON 中为 `null`）。
+
+`--json` 输出中的 `overall` 表示总体，`groups` 表示分组结果。`compare` 在每个结果中分别列出 `baseline`、`candidate`、`delta` 和 `warnings`。
+
+### 运行测试与配对评测
+
+```bash
 # 1. 运行自带单元测试与 CLI 集成测试
 python3 -m unittest discover -s tests -v
 
@@ -90,7 +140,7 @@ python3 agent_call_probe.py simulate examples/all16_step_vs_batch.jsonl --k 1,3,
 
 ## 数据输入规范（CSV / JSONL）
 
-每条运行记录仅需 **4 个必填字段**（重复键保留最后一条有效记录；`infra_failed=true` 的异常记录会自动跳过）：
+所有命令都会跳过 `infra_failed=true` 的记录。`profile` 和 `compare` 要求端到端耗时为非负有限数。以下四个字段仅在配对评测时全部必填。配对命令按 `(group, task_id, variant)` 保留最后一条有效记录，再按相同的 `group` 和 `task_id` 配对。
 
 | 字段名 | 类型 | 含义 | 自动兼容的别名 |
 | :--- | :--- | :--- | :--- |
@@ -99,14 +149,14 @@ python3 agent_call_probe.py simulate examples/all16_step_vs_batch.jsonl --k 1,3,
 | `passed` | 布尔或 `0/1` | 确定性任务通过标记 | `pass`, `verified_pass`, `final_pass`, `solved` |
 | `t_e2e_s` | 浮点数 | Agent 端到端耗时（秒） | `t_agent_e2e_s`, `latency_s` |
 
-最小 CSV 模板（[examples/minimal_5probes.csv](examples/minimal_5probes.csv)）：
+配对评测 CSV 示例节选自 [examples/minimal_5probes.csv](examples/minimal_5probes.csv)。
 
 ```csv
 task_id,variant,passed,t_e2e_s
-1,step_by_step,1,164.08
-1,batched,1,132.65
-2,step_by_step,1,173.44
-2,batched,1,128.45
+1,step_by_step,1,98.79
+1,batched,1,52.87
+121,step_by_step,1,134.22
+121,batched,1,72.15
 ```
 
 **可选诊断字段**：`group`、`t_think_s`、`t_non_think_s`（兼容 `t_action_s`）、`t_tool_s`、`t_retry_s`、`llm_calls`、`tool_calls`、`reasoning_tokens`、`completion_tokens`、`first_shot_pass`。
@@ -162,6 +212,11 @@ python3 agent_call_probe.py decide examples/format_ablation_batched.jsonl \
 
 ```python
 import agent_call_probe as acp
+
+stats = acp.profile("examples/after.csv", tail_s=60)
+print(stats["overall"]["p90_s"])
+comparison = acp.compare("examples/before.csv", "examples/after.csv")
+print(comparison["overall"]["delta"], comparison["overall"]["warnings"])
 
 records = acp.load_records(["examples/minimal_5probes.csv"])
 base, cand, paired_by_group = acp.pair_records(

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""agent_call_probe.py — Standalone Paired Probe Calibrator & 4-Bucket Latency Ledger for Reasoning Agents.
+"""agent_call_probe.py — Latency profiling, unpaired comparison and paired evaluation for reasoning agents.
 
 Zero third-party dependencies (Python 3.9+ standard library only). Copy this single file into any
 agent repository to evaluate "Baseline Strategy A vs. Candidate Strategy B" (e.g., serial ReAct vs.
 parallel batching, raw vs. compact tool outputs, high vs. low thinking budget, Model A vs. Model B).
 
-Minimal Input Schema (JSONL or CSV — only 4 required fields per run):
+Profile a log with just t_e2e_s. Compare two logs in file order or use variant in a single log.
+The paired commands (validate, ledger, decide, simulate) require all four fields per run:
   - task_id   : Unique task identifier within a group (str or int)
   - variant   : Strategy name, e.g. "step_by_step" vs "batched" (str)
   - passed    : Deterministic task success flag (bool or 0/1)
@@ -32,6 +33,8 @@ Three-Gate Probe Decision Rule (intuitive, zero tuning):
   Otherwise -> KEEP_BASELINE.
 
 CLI Subcommands:
+  python3 agent_call_probe.py profile production.csv --tail-s 60
+  python3 agent_call_probe.py compare before.csv after.csv
   python3 agent_call_probe.py validate examples/all16_step_vs_batch.jsonl
   python3 agent_call_probe.py ledger   examples/all16_step_vs_batch.jsonl --baseline step_by_step --candidate batched
   python3 agent_call_probe.py decide   examples/minimal_5probes.csv --baseline step_by_step --candidate batched
@@ -43,11 +46,12 @@ import argparse
 import csv
 import dataclasses
 import json
+import math
 import pathlib
 import random
 import statistics
 import sys
-from typing import Any, Callable, Iterable
+from typing import Any, Iterable
 
 
 @dataclasses.dataclass
@@ -161,6 +165,35 @@ def _opt_bool(row: dict[str, Any], *keys: str) -> bool | None:
     return None
 
 
+def _variant(row: dict[str, Any]) -> str | None:
+    for key in ("variant", "mode", "strategy"):
+        if row.get(key) not in (None, ""):
+            return str(row[key]).strip()
+    return None
+
+
+def _outcome_and_latency(row: dict[str, Any]) -> tuple[bool | None, float | None]:
+    passed = _opt_bool(row, "passed", "pass", "verified_pass", "final_pass", "solved")
+    return passed, _opt_float(row, "t_agent_e2e_s", "t_e2e_s", "latency_s")
+
+
+def _llm_times(row: dict[str, Any], *, require_complete_steps: bool = False) -> tuple[float | None, float | None]:
+    think = _opt_float(row, "t_think_s")
+    steps = row.get("step_logs")
+    if think is None and isinstance(steps, list) and steps:
+        if not all(isinstance(x, dict) for x in steps):
+            raise ValueError("step_logs must contain JSON objects")
+        # Paired mode historically counts unrecorded steps as zero.
+        if not require_complete_steps or all(x.get("t_think_s") not in (None, "") for x in steps):
+            think = sum(float(x.get("t_think_s", 0.0) or 0.0) for x in steps)
+    other = _opt_float(row, "t_non_think_s", "t_action_s")
+    if other is None and think is not None:
+        total = _opt_float(row, "t_llm_s")
+        if total is not None:
+            other = max(0.0, total - think)
+    return think, other
+
+
 def normalize_row(row: dict[str, Any], default_group: str = "default") -> RunRecord | None:
     """Convert a raw JSON/CSV dict into a RunRecord, skipping infra_failed rows."""
     if _opt_bool(row, "infra_failed"):
@@ -174,41 +207,21 @@ def normalize_row(row: dict[str, Any], default_group: str = "default") -> RunRec
     if tid is None:
         raise ValueError(f"Missing required field `task_id` in row keys: {sorted(row.keys())}")
 
-    variant = None
-    for k in ("variant", "mode", "strategy"):
-        if k in row and row[k] not in (None, ""):
-            variant = str(row[k]).strip()
-            break
+    variant = _variant(row)
     if variant is None:
         raise ValueError(f"Missing required field `variant` (or `mode`) for task_id={tid}")
 
-    passed = _opt_bool(row, "passed", "pass", "verified_pass", "final_pass", "solved")
+    passed, t_e2e = _outcome_and_latency(row)
     if passed is None:
         raise ValueError(f"Missing required field `passed` for task_id={tid}")
 
-    t_e2e = _opt_float(row, "t_agent_e2e_s", "t_e2e_s", "latency_s")
     if t_e2e is None:
         raise ValueError(f"Missing required field `t_e2e_s` for task_id={tid}")
 
     grp = str(row.get("group") or default_group).strip() or default_group
 
-    # Extract optional all-step thinking if step_logs exist, otherwise top-level t_think_s
+    t_think, t_non_think = _llm_times(row)
     steps = row.get("step_logs")
-    if isinstance(steps, list) and steps:
-        t_think_all = sum(float(x.get("t_think_s", 0.0) or 0.0) for x in steps)
-        # Keep record-level 4-bucket fields for exact closure check, while storing all-step thinking if top-level missing
-        t_think = _opt_float(row, "t_think_s")
-        if t_think is None:
-            t_think = t_think_all
-    else:
-        t_think = _opt_float(row, "t_think_s")
-
-    t_non_think = _opt_float(row, "t_non_think_s", "t_action_s")
-    if t_non_think is None and t_think is not None:
-        t_llm = _opt_float(row, "t_llm_s")
-        if t_llm is not None:
-            t_non_think = max(0.0, t_llm - t_think)
-
     t_tool = _opt_float(row, "t_tool_s")
     t_retry = _opt_float(row, "t_retry_s")
 
@@ -242,35 +255,37 @@ def normalize_row(row: dict[str, Any], default_group: str = "default") -> RunRec
     )
 
 
+def _iter_rows(fp: pathlib.Path, input_format: str) -> Iterable[tuple[int, dict[str, Any]]]:
+    fmt = input_format if input_format != "auto" else ("csv" if fp.suffix.lower() == ".csv" else "jsonl")
+    with fp.open("r", encoding="utf-8-sig", newline="") as f:
+        if fmt == "csv":
+            reader = csv.DictReader(f)
+            for row in reader:
+                yield reader.line_num, row
+        else:
+            for line_no, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    raw = json.loads(line)
+                except json.JSONDecodeError as e:
+                    raise ValueError(f"{fp}:{line_no}: invalid JSON ({e})") from e
+                if not isinstance(raw, dict):
+                    raise ValueError(f"{fp}:{line_no}: expected a JSON object")
+                yield line_no, raw
+
+
 def load_records(paths: Iterable[str | pathlib.Path], input_format: str = "auto") -> list[RunRecord]:
     """Load RunRecords from one or more JSONL or CSV files (latest non-failed entry wins on duplicate keys)."""
     dedup: dict[tuple[str, str, str], RunRecord] = {}
     path_list = [pathlib.Path(p) for p in paths]
     multi = len(path_list) > 1
     for fp in path_list:
-        fmt = input_format
-        if fmt == "auto":
-            fmt = "csv" if fp.suffix.lower() == ".csv" else "jsonl"
         default_grp = fp.stem if multi else "default"
-        if fmt == "csv":
-            with fp.open("r", encoding="utf-8", newline="") as f:
-                for row in csv.DictReader(f):
-                    rec = normalize_row(row, default_group=default_grp)
-                    if rec is not None:
-                        dedup[(rec.group, rec.task_id, rec.variant)] = rec
-        else:
-            with fp.open("r", encoding="utf-8") as f:
-                for line_no, line in enumerate(f, 1):
-                    s = line.strip()
-                    if not s:
-                        continue
-                    try:
-                        raw = json.loads(s)
-                    except json.JSONDecodeError as e:
-                        raise ValueError(f"{fp}:{line_no}: invalid JSON ({e})") from e
-                    rec = normalize_row(raw, default_group=default_grp)
-                    if rec is not None:
-                        dedup[(rec.group, rec.task_id, rec.variant)] = rec
+        for _, row in _iter_rows(fp, input_format):
+            rec = normalize_row(row, default_group=default_grp)
+            if rec is not None:
+                dedup[(rec.group, rec.task_id, rec.variant)] = rec
     return list(dedup.values())
 
 
@@ -599,7 +614,259 @@ def simulate_probes(
     return results
 
 
+# --- Request-level statistics. Each row is an observation, even for a repeated task. ---
+
+_STAGES = {"t_think_s": "Thinking", "t_non_think_s": "Other LLM", "t_tool_s": "Tool", "t_retry_s": "Retry"}
+_LATENCIES = ("mean_s", "p50_s", "p90_s", "p99_s")
+_UNPAIRED_NOTE = (
+    "Descriptive comparison only. Differences in workload mix or serving load can affect "
+    "the results. These observations do not establish causation."
+)
+
+
+@dataclasses.dataclass
+class _Sample:
+    group: str
+    variant: str | None
+    latency: float
+    passed: bool | None
+    metrics: dict[str, float]
+
+
+def _samples(
+    path: str | pathlib.Path, input_format: str, group: str | None,
+    variant: str | None = None, *, require_variant: bool = False,
+) -> list[_Sample]:
+    rows = []
+    for line, raw in _iter_rows(pathlib.Path(path), input_format):
+        try:
+            if _opt_bool(raw, "infra_failed"):
+                continue
+            name = str(raw.get("group") or "default").strip() or "default"
+            label = _variant(raw)
+            if (group is not None and name != group) or (variant is not None and label != variant):
+                continue
+            if require_variant and not label:
+                raise ValueError("single-file compare requires variant on every row")
+            passed, latency = _outcome_and_latency(raw)
+            if latency is None or not math.isfinite(latency) or latency < 0:
+                raise ValueError("t_e2e_s must be a finite, non-negative number")
+
+            think, other = _llm_times(raw, require_complete_steps=True)
+            values = {
+                "t_think_s": think, "t_non_think_s": other,
+                "t_tool_s": _opt_float(raw, "t_tool_s"), "t_retry_s": _opt_float(raw, "t_retry_s"),
+                "tool_calls": _opt_float(raw, "tool_calls"), "llm_calls": _opt_float(raw, "llm_calls"),
+            }
+            metrics = {key: x for key, x in values.items() if x is not None}
+            for key, x in metrics.items():
+                if not math.isfinite(x) or x < 0 or (key.endswith("_calls") and not x.is_integer()):
+                    raise ValueError(f"invalid {key}: {x}")
+            rows.append(_Sample(name, label, latency, passed, metrics))
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError(f"{path}:{line}: {exc}") from exc
+    if not rows:
+        raise ValueError(f"{path}: no usable observations after filtering (group={group!r}, variant={variant!r})")
+    return rows
+
+
+def _pearson(xs: list[float], ys: list[float]) -> float | None:
+    """Pearson correlation, including on Python 3.9 which lacks statistics.correlation."""
+    if min(xs) == max(xs) or min(ys) == max(ys):
+        return None
+    mx, my = statistics.fmean(xs), statistics.fmean(ys)
+    dx = [x - mx for x in xs]
+    dy = [y - my for y in ys]
+    scale = math.hypot(*dx) * math.hypot(*dy)
+    if not scale:
+        return None
+    return max(-1.0, min(1.0, math.fsum(x * y for x, y in zip(dx, dy)) / scale))
+
+
+def _summary(rows: list[_Sample], tail_s: float) -> dict[str, Any]:
+    if not math.isfinite(tail_s) or tail_s < 0:
+        raise ValueError("tail_s must be finite and non-negative")
+    times = [r.latency for r in rows]
+    n = len(times)
+    cuts = statistics.quantiles(times, n=100, method="inclusive") if n > 1 else times * 99
+    tail = sum(t > tail_s for t in times)
+    labels = [r.passed for r in rows if r.passed is not None]
+    out: dict[str, Any] = {
+        "n": n, "mean_s": statistics.fmean(times),
+        "p50_s": cuts[49], "p90_s": cuts[89], "p99_s": cuts[98],
+        "tail_n": tail, "tail_pct": 100 * tail / n,
+        "labeled_n": len(labels), "passed_n": sum(labels) if labels else None,
+        "pass_pct": 100 * sum(labels) / len(labels) if labels else None,
+    }
+    for key in (*_STAGES, "tool_calls", "llm_calls"):
+        observed = [r for r in rows if key in r.metrics]
+        if not observed:
+            continue
+        values = [r.metrics[key] for r in observed]
+        total_times = [r.latency for r in observed]
+        out[key + "_n"] = len(observed)
+        out[key + "_mean"] = statistics.fmean(values)
+        if key in _STAGES:
+            # Use exactly the rows where the stage was measured for both sums.
+            total = math.fsum(total_times)
+            out[key + "_share_pct"] = 100 * math.fsum(values) / total if total else None
+        elif key == "tool_calls":
+            out["tool_latency_r"] = _pearson(values, total_times)
+    return out
+
+
+def _by_group(rows: list[_Sample]) -> dict[str, list[_Sample]]:
+    groups: dict[str, list[_Sample]] = {}
+    for row in rows:
+        groups.setdefault(row.group, []).append(row)
+    return groups
+
+
+def profile(
+    path: str | pathlib.Path, *, tail_s: float = 60.0, group: str | None = None,
+    variant: str | None = None, input_format: str = "auto",
+) -> dict[str, Any]:
+    """Profile one CSV/JSONL log without requiring task IDs, outcomes or variants."""
+    rows = _samples(path, input_format, group, variant)
+    groups = _by_group(rows)
+    return {
+        "mode": "profile", "tail_threshold_s": tail_s, "overall": _summary(rows, tail_s),
+        "groups": {g: _summary(rs, tail_s) for g, rs in groups.items()} if len(groups) > 1 else {},
+    }
+
+
+def _delta_key(key: str) -> str:
+    return key.removesuffix("_pct") + "_pp" if key.endswith("_pct") else key
+
+
+def _comparison(before: list[_Sample], after: list[_Sample], tail_s: float) -> dict[str, Any]:
+    base = _summary(before, tail_s) if before else None
+    cand = _summary(after, tail_s) if after else None
+    delta: dict[str, float | None] = {}
+    warnings = []
+    if base is None or cand is None:
+        warnings.append("Group appears on only one side. No within-group comparison is available.")
+    else:
+        for key, value in base.items():
+            if key == "n" or key.endswith("_n") or value is None or cand.get(key) is None:
+                continue
+            # Rounding a floating-point sum over unequal sample sizes can create a spurious regression.
+            change = 0.0 if math.isclose(cand[key], value, rel_tol=1e-12) else cand[key] - value
+            delta[_delta_key(key)] = change
+            if key in _LATENCIES:
+                delta[key + "_change_pct"] = 100 * change / value if value else None
+        slower = [key.removesuffix("_s").upper() for key in _LATENCIES if delta[key] > 0]
+        if slower:
+            warnings.append("Higher latency: " + ", ".join(slower))
+        if delta["tail_pp"] > 0:
+            warnings.append("A larger share of requests exceeded the tail threshold.")
+        if delta.get("pass_pp", 0) < 0:
+            warnings.append("Lower pass rate among labeled requests.")
+    return {"baseline": base, "candidate": cand, "delta": delta, "warnings": warnings}
+
+
+def compare(
+    before: str | pathlib.Path, after: str | pathlib.Path | None = None, *,
+    baseline: str | None = None, candidate: str | None = None,
+    tail_s: float = 60.0, group: str | None = None, input_format: str = "auto",
+) -> dict[str, Any]:
+    """Compare independent logs in file order, or select two variants from one file."""
+    if after is not None:
+        if baseline is not None or candidate is not None:
+            raise ValueError("--baseline and --candidate select variants in a single file only")
+        baseline, candidate = str(before), str(after)
+        left = _samples(before, input_format, group)
+        right = _samples(after, input_format, group)
+    else:
+        rows = _samples(before, input_format, group, require_variant=True)
+        labels = list(dict.fromkeys(r.variant for r in rows))
+        if baseline is None and candidate is None and len(labels) == 2:
+            if set(labels) == {"step_by_step", "batched"}:
+                baseline, candidate = "step_by_step", "batched"
+            elif set(labels) == {"before", "after"}:
+                baseline, candidate = "before", "after"
+            else:
+                baseline, candidate = labels
+        if baseline == candidate or baseline not in labels or candidate not in labels:
+            raise ValueError(f"Select two distinct variants with --baseline and --candidate. Found {labels}")
+        left = [r for r in rows if r.variant == baseline]
+        right = [r for r in rows if r.variant == candidate]
+
+    a, b = _by_group(left), _by_group(right)
+    groups = sorted(a.keys() | b.keys())
+    return {
+        "mode": "compare", "baseline": baseline, "candidate": candidate,
+        "tail_threshold_s": tail_s, "note": _UNPAIRED_NOTE,
+        "overall": _comparison(left, right, tail_s),
+        "groups": {g: _comparison(a.get(g, []), b.get(g, []), tail_s) for g in groups}
+        if len(groups) > 1 else {},
+    }
+
+
 # --- CLI Formatting Helpers ---
+
+def _print_stats(report: dict[str, Any]) -> None:
+    comparing = report["mode"] == "compare"
+    if comparing:
+        print(f"Unpaired comparison: {report['baseline']} -> {report['candidate']}")
+        print(report["note"])
+    print(f"Tail = latency > {report['tail_threshold_s']:g}s")
+    metrics = {
+        "n": "Requests", "mean_s": "Mean (s)", "p50_s": "P50 (s)",
+        "p90_s": "P90 (s)", "p99_s": "P99 (s)", "tail_n": "Tail requests",
+        "tail_pct": "Tail (%)", "labeled_n": "Labeled requests", "pass_pct": "Pass (%)",
+    }
+    for key, name in _STAGES.items():
+        metrics[key + "_n"] = name + " observations"
+        metrics[key + "_mean"] = name + " mean (s)"
+        metrics[key + "_share_pct"] = name + " share (%)"
+    for key, name in (("tool_calls", "Tool calls"), ("llm_calls", "LLM calls")):
+        metrics[key + "_n"] = name + " observations"
+        metrics[key + "_mean"] = name + " mean"
+    metrics["tool_latency_r"] = "Tool calls vs latency (r)"
+
+    for name, block in [("Overall", report["overall"]), *report["groups"].items()]:
+        sides = [block.get("baseline") or {}, block.get("candidate") or {}] if comparing else [block]
+        heading = f"{'Baseline':>13} {'Candidate':>13} {'Change':>23}" if comparing else f"{'Value':>13}"
+        print(f"\n{name:<30} {heading}")
+        for key, label in metrics.items():
+            if not any(key in side for side in sides):
+                continue
+            cells = []
+            for side in sides:
+                value = side.get(key)
+                cells.append("—" if value is None else str(value) if isinstance(value, int) else f"{value:.4f}")
+            line = f"{label:<30} " + " ".join(f"{x:>13}" for x in cells)
+            if comparing:
+                is_rate = key.endswith("_pct")
+                delta = block["delta"].get(_delta_key(key))
+                if delta is not None:
+                    change = f"{delta:+.4f}" + (" pp" if is_rate else "")
+                    pct = block["delta"].get(key + "_change_pct")
+                    if pct is not None:
+                        change += f" ({pct:+.1f}%)"
+                    line += f" {change:>23}"
+            print(line)
+        for warning in block.get("warnings", []):
+            print(f"[WARN] {warning}")
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    options = dict(tail_s=args.tail_s, group=args.group, input_format=args.input_format)
+    try:
+        if args.cmd == "profile":
+            report = profile(args.input, variant=args.variant, **options)
+        else:
+            report = compare(args.before, args.after, baseline=args.baseline, candidate=args.candidate, **options)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+        else:
+            _print_stats(report)
+    except (OSError, ValueError, OverflowError, csv.Error) as exc:
+        print(f"{args.cmd}: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
 
 def _cmd_validate(args: argparse.Namespace) -> int:
     recs = load_records(args.inputs, input_format=args.input_format)
@@ -734,16 +1001,34 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent_call_probe.py",
-        description="Standalone Paired Probe Calibrator & 4-Bucket Latency Ledger for Reasoning Agents.",
+        description="Profile agent latency, compare independent logs or evaluate paired strategies.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_io(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--input-format", choices=["auto", "jsonl", "csv"], default="auto")
+        sp.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+
+    p_prof = sub.add_parser("profile", help="Summarize one log with only t_e2e_s required")
+    p_prof.add_argument("input", help="CSV or JSONL request log")
+    p_prof.add_argument("--variant", help="Only include this variant")
+
+    p_cmp = sub.add_parser("compare", help="Compare two logs or two variants without pairing tasks")
+    p_cmp.add_argument("before", help="Baseline log, or one log containing both variants")
+    p_cmp.add_argument("after", nargs="?", help="Candidate log (omit for single-file comparison)")
+    p_cmp.add_argument("--baseline", help="Baseline variant for a single file")
+    p_cmp.add_argument("--candidate", help="Candidate variant for a single file")
+    for sp in (p_prof, p_cmp):
+        add_io(sp)
+        sp.add_argument("--tail-s", type=float, default=60.0, help="Count requests above this many seconds (default: 60)")
+        sp.add_argument("--group", help="Only include this workload group")
+        sp.set_defaults(func=_cmd_stats)
 
     def add_common(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("inputs", nargs="+", help="One or more JSONL or CSV trace files")
         sp.add_argument("--baseline", default=None, help="Baseline variant name (auto-detected if 2 variants)")
         sp.add_argument("--candidate", default=None, help="Candidate variant name (auto-detected if 2 variants)")
-        sp.add_argument("--input-format", choices=["auto", "jsonl", "csv"], default="auto")
-        sp.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+        add_io(sp)
 
     p_val = sub.add_parser("validate", help="Validate trace schema, pairing, and 4-bucket closure")
     add_common(p_val)
