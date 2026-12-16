@@ -65,7 +65,7 @@ python3 agent_call_probe.py profile examples/after.csv --tail-s 60
 python3 agent_call_probe.py compare examples/before.csv examples/after.csv
 
 # Select two variants and a workload from a single file
-python3 agent_call_probe.py compare examples/all16_step_vs_batch.jsonl \
+python3 agent_call_probe.py compare examples/all22_step_vs_batch.jsonl \
   --baseline step_by_step --candidate batched --group 'TP-Search|GLM-5.3-Flash'
 ```
 
@@ -96,17 +96,17 @@ The JSON report has `overall` and `groups` sections. Each comparison contains `b
 # 1. Run bundled unit & CLI tests
 python3 -m unittest discover -s tests -v
 
-# 2. Validate trace pairing and 4-bucket timing closure (695 bundled runs across 6 reasoning models)
-python3 agent_call_probe.py validate examples/all16_step_vs_batch.jsonl
+# 2. Validate trace pairing and 4-bucket timing closure (958 runs across 8 model versions)
+python3 agent_call_probe.py validate examples/all22_step_vs_batch.jsonl
 
 # 3. Make a 3-Gate ADOPT / KEEP_BASELINE decision on a 5-task CSV probe
 python3 agent_call_probe.py decide examples/minimal_5probes.csv
 
-# 4. Inspect the 4-bucket net-latency ledger across all 16 (benchmark x model) groups
-python3 agent_call_probe.py ledger examples/all16_step_vs_batch.jsonl
+# 4. Inspect the 4-bucket net-latency ledger across all 22 benchmark–version groups
+python3 agent_call_probe.py ledger examples/all22_step_vs_batch.jsonl
 
 # 5. Simulate offline k-probe calibration across k = 1, 3, 5, 8, 10
-python3 agent_call_probe.py simulate examples/all16_step_vs_batch.jsonl --k 1,3,5,8,10
+python3 agent_call_probe.py simulate examples/all22_step_vs_batch.jsonl --k 1,3,5,8,10
 ```
 
 All subcommands accept `--json` for CI/CD integration.
@@ -140,13 +140,22 @@ task_id,variant,passed,t_e2e_s
 
 ## Real Bundled Examples & Outputs
 
-### 1. Validating 4-Bucket Closure (`examples/all16_step_vs_batch.jsonl`)
+### 1. Validating 4-Bucket Closure (`examples/all22_step_vs_batch.jsonl`)
 
-Bundled traces cover **6 reasoning models × 3 deterministic public benchmarks** (`BFCL` 30 tasks, `TravelPlanner-CE` 18 tasks, `TravelPlanner-Search` 18 tasks [Kimi `n=17`]; 695 valid runs / 347 matched pairs):
+The [paired data](examples/all22_step_vs_batch.jsonl) cover **6 model families, 8 model versions and 22 benchmark–version groups**. Both `DS-V4.1-Flash-1017` and `DS-V4.1-Flash-1214` appear in all three settings. Each pair compares `step_by_step` and `batched` on the same task with the same model. A task can recur across models.
+
+| Setting | Versions | Matched pairs |
+| --- | ---: | ---: |
+| BFCL | 7 | 210 |
+| TravelPlanner-CE | 7 | 126 |
+| TravelPlanner-Search | 8 | 143 |
+| **Total** | | **479** |
+
+The file contains 958 runs with timing and outcome fields. It excludes the unmatched Kimi-K2.6 run on TP-Search task `102`, leaving 17 pairs for that group. For BFCL, `passed` reflects final verification. The auxiliary `first_shot_pass` checks only the initial batch in batched mode and allows consecutive error-free calls in sequential mode.
 
 ```text
-Validated 695 records across 16 group(s): 347 matched pairs (step_by_step vs batched).
-4-bucket timing closure verified on 695 records (max |residual| = 0.0016s).
+Validated 958 records across 22 group(s): 479 matched pairs (step_by_step vs batched).
+4-bucket timing closure verified on 958 records (max |residual| = 0.0017s).
 ```
 
 ### 2. Catching a Counterintuitive Format Regression (`raw` vs `compact` CSV)
@@ -166,20 +175,46 @@ python3 agent_call_probe.py decide examples/format_ablation_batched.jsonl \
   [PASS] gate3_tool_inflation  : tool_ratio=1.09x <= 1.30x
 ```
 
-### 3. Offline `k`-Probe Simulation & Practical Boundaries
+### 3. Reproduce the paired probe experiment (Section 4.5)
+
+For each group, sample `k` pairs and use the other pairs for evaluation. Choose batching if the median paired latency difference is negative and the number of passes is at least as high as the baseline. `--max-tool-ratio 0` disables the extra tool-count check. `--preserve-order` uses the file’s group and task order so that the seed reproduces the original draws.
+
+```bash
+python3 agent_call_probe.py simulate examples/all22_step_vs_batch.jsonl \
+  --k 3,5,8 --draws 1000 --seed 2026 --max-tool-ratio 0 --preserve-order
+```
+
+```text
+=== Offline k-Probe Calibration Simulation (step_by_step -> batched | draws=1000, min_speedup=0.0s, max_tool_ratio=0.0) ===
+  k | Grps | Held |    Base E2E/Pass |    Cand E2E/Pass |   Calib E2E/Pass | Match% | Regret(E2E/Pass)
+------------------------------------------------------------------------------------------------------
+  3 |   22 |  413 |   127.4s / 67.0% |    99.6s / 69.0% |   109.4s / 69.1% |  59.4% | +7.23s / +3.55pp
+  5 |   22 |  369 |   124.5s / 67.2% |    97.5s / 69.0% |   107.0s / 69.5% |  61.7% | +6.33s / +3.35pp
+  8 |   22 |  303 |   118.3s / 67.4% |    93.0s / 69.0% |   101.3s / 69.7% |  62.4% | +5.19s / +3.41pp
+```
+
+At `k=8`, the selected policy averaged **101.3 s with a 69.7% pass rate** across the 303 held-out pairs per draw. It saved 17.0 s per task relative to always using sequential calls. Always batching was 8.3 s faster and passed 0.7 percentage points fewer tasks. These estimates exclude the cost of the probes.
+
+#### Default three-gate policy
+
+By default, `simulate` also requires mean tool calls to stay within 1.30× the baseline and sorts groups and task IDs before sampling. Run this command to evaluate the default policy across five probe sizes.
+
+```bash
+python3 agent_call_probe.py simulate examples/all22_step_vs_batch.jsonl --k 1,3,5,8,10
+```
 
 ```text
 === Offline k-Probe Calibration Simulation (step_by_step -> batched | draws=1000, min_speedup=0.0s, max_tool_ratio=1.3) ===
   k | Grps | Held |    Base E2E/Pass |    Cand E2E/Pass |   Calib E2E/Pass | Match% | Regret(E2E/Pass)
 ------------------------------------------------------------------------------------------------------
-  1 |   16 |  331 |   161.2s / 62.6% |   128.5s / 64.3% |   144.9s / 64.2% |  48.6% | +14.11s / +4.88pp
-  3 |   16 |  299 |   158.0s / 63.0% |   126.0s / 64.5% |   141.8s / 65.3% |  54.1% | +12.13s / +4.20pp
-  5 |   16 |  267 |   154.1s / 63.3% |   123.4s / 64.7% |   138.9s / 65.9% |  57.1% | +11.82s / +3.93pp
-  8 |   16 |  219 |   146.1s / 64.0% |   117.3s / 65.0% |   132.0s / 67.1% |  60.5% | +11.25s / +3.48pp
- 10 |   16 |  187 |   138.9s / 64.7% |   111.8s / 65.4% |   126.3s / 67.5% |  61.5% | +12.10s / +3.49pp
+  1 |   22 |  457 |   129.9s / 66.8% |   101.5s / 68.9% |   114.9s / 68.5% |  51.5% | +11.65s / +3.95pp
+  3 |   22 |  413 |   127.5s / 67.0% |    99.7s / 69.0% |   113.9s / 68.9% |  53.1% | +11.56s / +3.72pp
+  5 |   22 |  369 |   124.4s / 67.1% |    97.4s / 69.0% |   111.8s / 69.3% |  55.9% | +11.31s / +3.46pp
+  8 |   22 |  303 |   118.1s / 67.4% |    92.8s / 69.1% |   106.6s / 69.8% |  57.6% | +10.86s / +3.33pp
+ 10 |   22 |  259 |   112.8s / 67.6% |    88.8s / 69.1% |   102.3s / 70.0% |  58.3% | +10.98s / +3.38pp
 ```
 
-> **Honest Scope Note**: Paired probing is a **pre-release shadow/canary sanity check**, not an online per-task router. On high-variance reasoning workloads (`temperature > 0`), it reliably blocks clear quality drops or severe regressions (achieving higher held-out pass rate than both fixed policies at `k >= 3`), while oracle match rate plateaus around `~60%` due to single-run stochasticity. For production traces, pair tasks via **replay or shadow runs** on read-only/sandboxed tools and map consistency or health signals to `passed`.
+Each row averages 1,000 draws per group, weighted by the number of held-out pairs. As `k` grows, those weights change. Compare policies within a row. `Match%` is agreement with a decision made after seeing the held-out outcomes. That reference selects batching only when it reduces mean latency and preserves the pass rate. `Regret` reports extra seconds and lost percentage points relative to that reference. The decision applies to a group of tasks. For production logs, use replay or shadow runs to obtain paired outcomes.
 
 ---
 

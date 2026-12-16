@@ -70,30 +70,32 @@ class TestAgentCallProbe(unittest.TestCase):
             self.assertFalse(dec_qdrop["gates"]["gate2_quality"]["passed"])
 
     def test_cli_json_on_bundled_examples(self) -> None:
-        all16 = ROOT / "examples" / "all16_step_vs_batch.jsonl"
+        traces = ROOT / "examples" / "all22_step_vs_batch.jsonl"
         fmt_ab = ROOT / "examples" / "format_ablation_batched.jsonl"
-        self.assertTrue(all16.exists())
+        self.assertTrue(traces.exists())
         self.assertTrue(fmt_ab.exists())
 
-        # 1. Validate 4-bucket closure on all 695 records (347 matched pairs)
+        # 1. Every run in the paired experiment must have a partner and all four timings.
         buf = io.StringIO()
         with redirect_stdout(buf):
-            rc = acp.main(["validate", str(all16), "--json"])
+            rc = acp.main(["validate", str(traces), "--json"])
         self.assertEqual(rc, 0)
         v = json.loads(buf.getvalue())
-        self.assertEqual(v["total_valid_records"], 695)
-        self.assertEqual(v["groups"], 16)
-        self.assertEqual(v["matched_pairs"], 347)
+        self.assertEqual(v["total_valid_records"], 958)
+        self.assertEqual(v["records_with_4bucket"], 958)
+        self.assertEqual(v["groups"], 22)
+        self.assertEqual(v["matched_pairs"], 479)
         self.assertLess(v["max_4bucket_closure_err_s"], 0.01)
 
-        # 2. Simulate k=3,5 on all 16 groups
+        # 2. Simulate k=3,5 on all 22 groups with the default tool-count guard.
         buf2 = io.StringIO()
         with redirect_stdout(buf2):
-            rc2 = acp.main(["simulate", str(all16), "--k", "3,5", "--draws", "200", "--json"])
+            rc2 = acp.main(["simulate", str(traces), "--k", "3,5", "--draws", "200", "--json"])
         self.assertEqual(rc2, 0)
         sim = json.loads(buf2.getvalue())["simulation"]
         self.assertEqual(len(sim), 2)
-        self.assertEqual(sim[0]["eligible_groups"], 16)
+        self.assertEqual(sim[0]["eligible_groups"], 22)
+        self.assertEqual([row["held_out_tasks"] for row in sim], [413, 369])
         self.assertGreater(sim[0]["calibrated_pass_pct"], sim[0]["always_base_pass_pct"])
 
         # 3. Format ablation: raw vs compact -> KEEP_BASELINE (quality drop 9->5)
@@ -103,6 +105,27 @@ class TestAgentCallProbe(unittest.TestCase):
         dec_compact = next(iter(json.loads(buf3.getvalue())["decisions"].values()))
         self.assertEqual(dec_compact["decision"], "KEEP_BASELINE")
         self.assertFalse(dec_compact["gates"]["gate2_quality"]["passed"])
+
+    def test_seeded_simulation_preserves_input_order_on_request(self) -> None:
+        traces = ROOT / "examples" / "all22_step_vs_batch.jsonl"
+        records = acp.load_records([traces])
+        _, _, default = acp.pair_records(records)
+        self.assertEqual(list(default), sorted(default))
+        group = "TP-Search|Qwen3.5"
+        ids = [p.task_id for p in default[group]]
+        self.assertEqual(ids, sorted(ids))
+
+        _, _, ordered = acp.pair_records(records, preserve_order=True)
+        self.assertEqual([p.task_id for p in ordered[group]][:3], ["1", "2", "21"])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            acp.main(["simulate", str(traces), "--k", "8", "--draws", "10",
+                      "--max-tool-ratio", "0", "--preserve-order", "--json"])
+        result = json.loads(buf.getvalue())["simulation"][0]
+        self.assertEqual(result["held_out_tasks"], 303)
+        self.assertEqual([row["group"] for row in result["groups"]], list(ordered))
+        expected = acp.simulate_probes(ordered, k_values=[8], draws=10, max_tool_ratio=0, preserve_order=True)
+        self.assertEqual(result, expected[0])
 
 
 if __name__ == "__main__":

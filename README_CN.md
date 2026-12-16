@@ -66,7 +66,7 @@
   3. **工具执行耗时（`t_tool_s`）**：调用搜索、查库、运行脚本等外部工具的等待时间；
   4. **出错重试耗时（`t_retry_s`）**：因格式错误、参数报错或输出截断触发重试所花的时间。
 
-  `validate` 会逐条核对这 4 项相加是否等于总耗时 `t_e2e_s`（本仓库 695 条示例记录中最大误差为 `0.0016` 秒），确保没有漏记耗时，也没有重复计算首包等待。拆解完成后，`ledger` 会按每组对比的净结果给出 5 种归类：
+  `validate` 会逐条核对这 4 项相加是否等于总耗时 `t_e2e_s`（本次 958 条配对记录中最大误差为 `0.0017` 秒），帮助发现漏记或重复计时。拆解完成后，`ledger` 会按每组对比的净结果给出 5 种归类：
   - `WORK_ELIMINATION`：减少调用的同时思考耗时也下降
   - `PARTIAL_TRANSFER`：思考耗时略有增加，但省下的调用开销更多，总耗时仍下降
   - `OVER_TRANSFER`：思考耗时增幅超过省下的开销，总耗时反而上升
@@ -99,7 +99,7 @@ python3 agent_call_probe.py profile examples/after.csv --tail-s 60
 python3 agent_call_probe.py compare examples/before.csv examples/after.csv
 
 # 也可以在同一个文件中指定两种策略，按组查看结果
-python3 agent_call_probe.py compare examples/all16_step_vs_batch.jsonl \
+python3 agent_call_probe.py compare examples/all22_step_vs_batch.jsonl \
   --baseline step_by_step --candidate batched --group 'TP-Search|GLM-5.3-Flash'
 ```
 
@@ -130,17 +130,17 @@ python3 agent_call_probe.py compare examples/all16_step_vs_batch.jsonl \
 # 1. 运行自带单元测试与 CLI 集成测试
 python3 -m unittest discover -s tests -v
 
-# 2. 校验 6 个推理模型 × 3 套公开基准的 695 条示例日志配对与耗时完整性
-python3 agent_call_probe.py validate examples/all16_step_vs_batch.jsonl
+# 2. 校验 8 个模型版本的 958 条示例记录配对与耗时完整性
+python3 agent_call_probe.py validate examples/all22_step_vs_batch.jsonl
 
 # 3. 用最小 4 字段 CSV（5 道题）按三条规则判断是否切换策略
 python3 agent_call_probe.py decide examples/minimal_5probes.csv
 
-# 4. 查看全部 16 组（基准 × 模型）的分阶段耗时拆解
-python3 agent_call_probe.py ledger examples/all16_step_vs_batch.jsonl
+# 4. 查看全部 22 组（基准 × 模型版本）的分阶段耗时拆解
+python3 agent_call_probe.py ledger examples/all22_step_vs_batch.jsonl
 
 # 5. 模拟抽样题数 k=1,3,5,8,10 在留出题上的表现
-python3 agent_call_probe.py simulate examples/all16_step_vs_batch.jsonl --k 1,3,5,8,10
+python3 agent_call_probe.py simulate examples/all22_step_vs_batch.jsonl --k 1,3,5,8,10
 ```
 
 所有子命令均支持添加 `--json` 输出结构化 JSON，方便直接接入 CI/CD 门禁。
@@ -174,13 +174,22 @@ task_id,variant,passed,t_e2e_s
 
 ## 内置真实数据实测示例
 
-### 1. 核对数据配对与 4 项耗时完整性（`examples/all16_step_vs_batch.jsonl`）
+### 1. 核对数据配对与 4 项耗时完整性（`examples/all22_step_vs_batch.jsonl`）
 
-仓库附带了 6 个开源/国产推理模型在 3 套确定性公开基准上的 695 条脱敏配对日志（`BFCL` 30 题、`TravelPlanner-CE` 18 题、`TravelPlanner-Search` 18 题〔Kimi `n=17`〕，共 347 对）：
+[配对示例数据](examples/all22_step_vs_batch.jsonl)覆盖 **6 个模型家族、8 个版本，共 22 个基准与模型版本组合**。新增的 `DS-V4.1-Flash-1017` 和 `DS-V4.1-Flash-1214` 均在三种任务设置下运行。每对记录对应同一模型在同一道题上的分步与合批结果，不同模型可复用同一道题。
+
+| 任务设置 | 模型版本数 | 配对数 |
+| --- | ---: | ---: |
+| BFCL | 7 | 210 |
+| TravelPlanner-CE | 7 | 126 |
+| TravelPlanner-Search | 8 | 143 |
+| **合计** | | **479** |
+
+文件含 958 条运行记录，提供耗时与验收等统计字段。Kimi-K2.6 在 TP-Search 第 `102` 题上仅有分步结果，剔除该条记录后该组有 17 对。BFCL 的 `passed` 以最终验收为准。辅助指标 `first_shot_pass` 在合批模式下只检查首批动作，在分步模式下允许连续执行多个无错误的调用。
 
 ```text
-Validated 695 records across 16 group(s): 347 matched pairs (step_by_step vs batched).
-4-bucket timing closure verified on 695 records (max |residual| = 0.0016s).
+Validated 958 records across 22 group(s): 479 matched pairs (step_by_step vs batched).
+4-bucket timing closure verified on 958 records (max |residual| = 0.0017s).
 ```
 
 ### 2. 拦截“缩短返回反而变慢且降质”的格式改动（`raw` vs `compact`）
@@ -200,20 +209,46 @@ python3 agent_call_probe.py decide examples/format_ablation_batched.jsonl \
   [PASS] gate3_tool_inflation  : tool_ratio=1.09x <= 1.30x
 ```
 
-### 3. 离线 `k` 探针模拟与适用边界
+### 3. 复现论文 §4.5 的成对探针实验
+
+每组随机抽取 `k` 对作为探针，用该组剩余题目评估。本实验在合批相比分步的配对时延差中位数小于零、且通过数不低于分步时选择合批。`--max-tool-ratio 0` 关闭额外的工具调用次数限制，`--preserve-order` 按文件中组名和题号首次出现的顺序抽样，以便用相同种子复现原实验。
+
+```bash
+python3 agent_call_probe.py simulate examples/all22_step_vs_batch.jsonl \
+  --k 3,5,8 --draws 1000 --seed 2026 --max-tool-ratio 0 --preserve-order
+```
+
+```text
+=== Offline k-Probe Calibration Simulation (step_by_step -> batched | draws=1000, min_speedup=0.0s, max_tool_ratio=0.0) ===
+  k | Grps | Held |    Base E2E/Pass |    Cand E2E/Pass |   Calib E2E/Pass | Match% | Regret(E2E/Pass)
+------------------------------------------------------------------------------------------------------
+  3 |   22 |  413 |   127.4s / 67.0% |    99.6s / 69.0% |   109.4s / 69.1% |  59.4% | +7.23s / +3.55pp
+  5 |   22 |  369 |   124.5s / 67.2% |    97.5s / 69.0% |   107.0s / 69.5% |  61.7% | +6.33s / +3.35pp
+  8 |   22 |  303 |   118.3s / 67.4% |    93.0s / 69.0% |   101.3s / 69.7% |  62.4% | +5.19s / +3.41pp
+```
+
+`k=8` 时，每轮共留出 303 对，探针策略的平均耗时为 **101.3 秒，通过率为 69.7%**。相较始终分步，平均每题节省 17.0 秒。相较始终合批，平均每题多用 8.3 秒，通过率高 0.7 个百分点。上述耗时均未计入探针本身的成本。
+
+#### 工具默认的三条规则
+
+默认设置会额外要求合批的平均工具调用次数不超过分步的 1.30 倍，并在抽样前按组名和题号排序。以下命令可对比五种探针样本量。
+
+```bash
+python3 agent_call_probe.py simulate examples/all22_step_vs_batch.jsonl --k 1,3,5,8,10
+```
 
 ```text
 === Offline k-Probe Calibration Simulation (step_by_step -> batched | draws=1000, min_speedup=0.0s, max_tool_ratio=1.3) ===
   k | Grps | Held |    Base E2E/Pass |    Cand E2E/Pass |   Calib E2E/Pass | Match% | Regret(E2E/Pass)
 ------------------------------------------------------------------------------------------------------
-  1 |   16 |  331 |   161.2s / 62.6% |   128.5s / 64.3% |   144.9s / 64.2% |  48.6% | +14.11s / +4.88pp
-  3 |   16 |  299 |   158.0s / 63.0% |   126.0s / 64.5% |   141.8s / 65.3% |  54.1% | +12.13s / +4.20pp
-  5 |   16 |  267 |   154.1s / 63.3% |   123.4s / 64.7% |   138.9s / 65.9% |  57.1% | +11.82s / +3.93pp
-  8 |   16 |  219 |   146.1s / 64.0% |   117.3s / 65.0% |   132.0s / 67.1% |  60.5% | +11.25s / +3.48pp
- 10 |   16 |  187 |   138.9s / 64.7% |   111.8s / 65.4% |   126.3s / 67.5% |  61.5% | +12.10s / +3.49pp
+  1 |   22 |  457 |   129.9s / 66.8% |   101.5s / 68.9% |   114.9s / 68.5% |  51.5% | +11.65s / +3.95pp
+  3 |   22 |  413 |   127.5s / 67.0% |    99.7s / 69.0% |   113.9s / 68.9% |  53.1% | +11.56s / +3.72pp
+  5 |   22 |  369 |   124.4s / 67.1% |    97.4s / 69.0% |   111.8s / 69.3% |  55.9% | +11.31s / +3.46pp
+  8 |   22 |  303 |   118.1s / 67.4% |    92.8s / 69.1% |   106.6s / 69.8% |  57.6% | +10.86s / +3.33pp
+ 10 |   22 |  259 |   112.8s / 67.6% |    88.8s / 69.1% |   102.3s / 70.0% |  58.3% | +10.98s / +3.38pp
 ```
 
-> **客观定位说明**：成对探针本质是**上线前的小规模影子回放 / 灰度校验**，而不是在线单题预测路由器。在推理模型高随机方差场景下，它擅长拦截明显掉分或明显变慢的高危方案（`k >= 3` 时留出集综合通过率持续高于固定分步与固定合批），但受单题随机波动限制，`k=8~10` 时命中事后最优的比例约 `60%`。若用于线上 trace，需先对抽样请求做**离线回放或旁路影子运行**以配对 `task_id`，并用业务结果一致性校验或线上健康信号映射为 `passed`。
+每组重复抽样 1,000 次，按各组留出题数加权汇总。随着 `k` 增大，各组权重也会变化，比较策略时应看同一行。`Match%` 表示探针与留出集事后决策的一致率。事后决策只在合批平均耗时更短且通过率不降时选择合批。`Regret` 分别表示相对该决策多花的秒数和少通过的百分点。探针为整组任务选择策略，使用生产日志时可通过离线回放或影子运行取得配对结果。
 
 ---
 

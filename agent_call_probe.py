@@ -35,10 +35,10 @@ Three-Gate Probe Decision Rule (intuitive, zero tuning):
 CLI Subcommands:
   python3 agent_call_probe.py profile production.csv --tail-s 60
   python3 agent_call_probe.py compare before.csv after.csv
-  python3 agent_call_probe.py validate examples/all16_step_vs_batch.jsonl
-  python3 agent_call_probe.py ledger   examples/all16_step_vs_batch.jsonl --baseline step_by_step --candidate batched
+  python3 agent_call_probe.py validate examples/all22_step_vs_batch.jsonl
+  python3 agent_call_probe.py ledger   examples/all22_step_vs_batch.jsonl --baseline step_by_step --candidate batched
   python3 agent_call_probe.py decide   examples/minimal_5probes.csv --baseline step_by_step --candidate batched
-  python3 agent_call_probe.py simulate examples/all16_step_vs_batch.jsonl --baseline step_by_step --candidate batched --k 1,3,5,8,10
+  python3 agent_call_probe.py simulate examples/all22_step_vs_batch.jsonl --k 3,5,8 --max-tool-ratio 0 --preserve-order
 """
 from __future__ import annotations
 
@@ -293,8 +293,10 @@ def pair_records(
     records: Iterable[RunRecord],
     baseline: str | None = None,
     candidate: str | None = None,
+    *,
+    preserve_order: bool = False,
 ) -> tuple[str, str, dict[str, list[PairedTask]]]:
-    """Match records by (group, task_id) across baseline and candidate variants."""
+    """Match by (group, task_id), optionally keeping the first-seen order of each key."""
     recs = list(records)
     variants = sorted({r.variant for r in recs})
     if baseline is None or candidate is None:
@@ -315,9 +317,9 @@ def pair_records(
             by_grp.setdefault(r.group, {}).setdefault(r.task_id, {})[r.variant] = r
 
     paired: dict[str, list[PairedTask]] = {}
-    for grp in sorted(by_grp):
+    for grp in (by_grp if preserve_order else sorted(by_grp)):
         plist: list[PairedTask] = []
-        for tid in sorted(by_grp[grp]):
+        for tid in (by_grp[grp] if preserve_order else sorted(by_grp[grp])):
             slot = by_grp[grp][tid]
             if baseline in slot and candidate in slot:
                 plist.append(PairedTask(group=grp, task_id=tid, base=slot[baseline], cand=slot[candidate]))
@@ -498,8 +500,9 @@ def simulate_probes(
     min_speedup_s: float = 0.0,
     max_tool_ratio: float = 1.30,
     seed: int = 2026,
+    preserve_order: bool = False,
 ) -> list[dict[str, Any]]:
-    """Run Monte-Carlo offline k-probe calibration across one or more task groups."""
+    """Draw probes from each task list, visiting groups in sorted or caller-supplied order."""
     results: list[dict[str, Any]] = []
     for k in k_values:
         eligible = {g: ps for g, ps in paired_by_group.items() if len(ps) > k}
@@ -513,7 +516,8 @@ def simulate_probes(
         w_adopt = w_match_oracle = 0.0
         per_group: list[dict[str, Any]] = []
 
-        for grp, pairs in sorted(eligible.items()):
+        # The seeded draw sequence depends on the order of both groups and tasks.
+        for grp, pairs in (eligible.items() if preserve_order else sorted(eligible.items())):
             n = len(pairs)
             held_n = n - k
             idxs = list(range(n))
@@ -947,7 +951,7 @@ def _cmd_decide(args: argparse.Namespace) -> int:
 
 def _cmd_simulate(args: argparse.Namespace) -> int:
     recs = load_records(args.inputs, input_format=args.input_format)
-    base, cand, paired = pair_records(recs, args.baseline, args.candidate)
+    base, cand, paired = pair_records(recs, args.baseline, args.candidate, preserve_order=args.preserve_order)
     if args.group:
         if args.group not in paired:
             raise ValueError(f"Group {args.group!r} not found in {sorted(paired.keys())}")
@@ -961,6 +965,7 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
         min_speedup_s=args.min_speedup_s,
         max_tool_ratio=args.max_tool_ratio,
         seed=args.seed,
+        preserve_order=args.preserve_order,
     )
     if args.json:
         print(json.dumps({"baseline": base, "candidate": cand, "simulation": sim}, ensure_ascii=False, indent=2))
@@ -1053,6 +1058,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--min-speedup-s", type=float, default=0.0, help="Gate 1 minimum median speedup in seconds (default: 0.0)")
     p_sim.add_argument("--max-tool-ratio", type=float, default=1.30, help="Gate 3 max candidate/baseline tool-call ratio (<=0 disables; default: 1.30)")
     p_sim.add_argument("--seed", type=int, default=2026, help="Random seed for reproducibility")
+    p_sim.add_argument("--preserve-order", action="store_true",
+                       help="Sample groups and task IDs in first-seen input order (default: sorted by name)")
     p_sim.add_argument("--show-groups", action="store_true", help="Show per-group breakdown for the first k")
     p_sim.set_defaults(func=_cmd_simulate)
 
