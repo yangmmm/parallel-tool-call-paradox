@@ -8,16 +8,25 @@ Calling several tools in one turn can save round trips to the model. But a reaso
 
 `parallel-tool-call-paradox` is a **single-file, zero-dependency** CLI and Python library (Python 3.9+). Start with one column of request times, compare two production windows, or evaluate two strategies on the same tasks to check whether a speedup preserves the pass rate.
 
-## Choose a command
+## When to use it
 
-| Data available | Command | Minimum fields per row | Question |
-| --- | --- | --- | --- |
-| One request log | `profile` | `t_e2e_s` | How slow is a typical request? How often do requests exceed a latency target? |
-| Two logs with different requests or sample sizes | `compare before.csv after.csv` | `t_e2e_s` | Did the median, tail latency or pass rate change after a rollout? |
-| Two strategies in one log, without matching tasks | `compare runs.csv` | `variant`, `t_e2e_s` | How do their latency distributions differ? |
-| Both strategies ran on the same tasks | `validate`, `ledger`, `decide`, `simulate` | `task_id`, `variant`, `passed`, `t_e2e_s` | How much time did we save per task? Should we switch strategies? |
+Whether you only have one production latency log or a full paired benchmark, you can match your workflow and available columns to the right command:
 
-All commands accept CSV and JSONL and support `--json` output. Only requests with an outcome contribute to the pass rate.
+| Use case | Required data (minimum fields per row) | Command | What it answers |
+| :--- | :--- | :--- | :--- |
+| **Production monitoring & slow-request triage** | Any single request log with `t_e2e_s` (add stage timings to find bottlenecks) | `profile` | What are the mean, P50/P90/P99, and tail rate? Is time spent thinking, waiting on tools, or retrying? |
+| **Rollout windows & unpaired online A/B logs** | Two logs with different requests or sample sizes (`t_e2e_s`; add `variant` if in one file) | `compare before.csv after.csv` or `compare runs.csv` | Did median latency, tail latency, or pass rate shift? Flags regressions without making a switch decision |
+| **Model selection & version upgrades** | Two models or checkpoints run on the same tasks (`task_id`, `variant`, `passed`, `t_e2e_s`) | `ledger`, `decide` | Where did the speedup come from? Did pass rate, first-shot accuracy, or tool count regress? |
+| **Local dev regressions** (prompts, tool formats, thinking caps) | Before/after runs on a fixed regression suite (same 4 paired fields) | `validate`, `ledger`, `decide` | Are stage timings consistent? Should this change be kept or reverted? |
+| **CI / release gates** | Main-branch baseline log + candidate PR log on the same suite (same 4 paired fields) | `decide --json` | Emit `ADOPT` to pass or `KEEP_BASELINE` to block with explicit gate failures |
+| **Production shadow replay** | Sampled production requests replayed against read-only or sandboxed tools, mapping output agreement or clean completion to `passed` (same 4 paired fields) | `ledger`, `decide`, `simulate` | Validate a new policy without affecting live traffic, and size the probe sample |
+
+All commands accept CSV and JSONL and support `--json` output. Only requests with an outcome (`passed`) contribute to pass rates.
+
+> **When it does not apply (or is limited)**
+> - **No same-task pairing**: Unpaired online A/B or rollout logs work with `profile` and `compare` for observation only; `decide` requires paired tasks.
+> - **No pass/consistency signal**: For purely subjective tasks without a reliable `passed` flag, use latency profiling and stage breakdowns only—the quality gate will not protect accuracy.
+> - **Not an online router**: Built for offline evaluation, CI gates, and pre-release checks, not dynamic per-request routing in production.
 
 ## What you can compare
 
