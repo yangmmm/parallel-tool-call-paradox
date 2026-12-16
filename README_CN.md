@@ -1,6 +1,6 @@
 # agent-call-probe
 
-**在推理型 Agent 中，少调一次大模型一定更快吗？**
+**在推理型 Agent 中，合并工具调用一定会更快吗？**
 
 [English](README.md) | [中文说明](README_CN.md)
 
