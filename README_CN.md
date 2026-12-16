@@ -217,6 +217,12 @@ python3 agent_call_probe.py decide examples/format_ablation_batched.jsonl \
 
 ---
 
+## 使用 Agent Skill（适配 AI 编程助手）
+
+如果你的原始日志来自 Langfuse、OpenTelemetry 或自定义业务格式，可以直接把本仓库的 [skills/parallel-tool-call-paradox/SKILL.md](skills/parallel-tool-call-paradox/SKILL.md) 加载到支持 Agent Skills 的编程助手（如 Antigravity、Claude Code、Codex、Cursor）中，让它自动完成字段映射、调用 `agent_call_probe.py` 并按规范解读结果。
+
+---
+
 ## Python 代码直接调用
 
 ```python

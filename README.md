@@ -183,6 +183,12 @@ python3 agent_call_probe.py decide examples/format_ablation_batched.jsonl \
 
 ---
 
+## Use as an Agent Skill
+
+If your traces come from Langfuse, OpenTelemetry, or custom logs, load [skills/parallel-tool-call-paradox/SKILL.md](skills/parallel-tool-call-paradox/SKILL.md) in any Agent Skills–compatible coding assistant (Antigravity, Claude Code, Codex, Cursor). It handles schema mapping, avoids timing double-counting (such as `TTFT`), runs `agent_call_probe.py`, and surfaces warnings and scope limits automatically.
+
+---
+
 ## Python API Usage
 
 ```python
