@@ -1,16 +1,18 @@
-# agent-call-probe
+# Parallel Tool Calls ≠ Faster Agents
 
-**Does one fewer LLM call always pay off in reasoning agents?**
+**When do parallel tool calls actually reduce end-to-end latency?**
 
 [English](README.md) | [中文说明](README_CN.md)
 
-`agent-call-probe` is a **single-file, zero-dependency** CLI and Python library (Python 3.9+ standard library only) for evaluating **Baseline Strategy A vs. Candidate Strategy B** on multi-step tool-using reasoning agents—such as:
+Calling several tools in one turn can save round trips to the model. But a reasoning agent may spend that time thinking longer, calling unnecessary tools, or retrying failed steps. Even a successful run can hide a drop in first-attempt accuracy.
 
-- **LLM Call Compression**: serial ReAct (`step_by_step`) vs. parallel tool batching (`batched`)
-- **Tool Return Formatting**: raw tables (`raw`) vs. stripped CSV (`compact`) vs. verbose JSON (`verbose`)
-- **Thinking Budgets & Model Swaps**: high vs. low reasoning cap, or Model A vs. Model B
+`parallel-tool-call-paradox` is a **single-file, zero-dependency** CLI and Python library (Python 3.9+). It compares two strategies on the same tasks, breaks down where the time went, and checks whether the faster strategy preserves the pass rate.
 
-When reasoning models think (`<think>`) inside every turn, cutting LLM call count in half does **not** guarantee lower end-to-end latency or preserved accuracy: saved round-trip overhead can be eaten up by thinking inflation, blind speculative tool over-querying, or broken first-shot accuracy hidden behind retries. `agent-call-probe` helps you account for where wall-clock time actually went and run a clean pre-release paired probe check before shipping a new orchestration policy.
+## What you can compare
+
+- **Tool calls** — sequential ReAct steps (`step_by_step`) vs. parallel tool calls in a single turn (`batched`)
+- **Tool outputs** — raw tables (`raw`), compact CSV (`compact`), or detailed JSON (`verbose`)
+- **Reasoning budgets and models** — different reasoning limits or different underlying models
 
 ---
 
@@ -31,8 +33,8 @@ When reasoning models think (`<think>`) inside every turn, cutting LLM call coun
 ## Quick Start
 
 ```bash
-git clone https://github.com/yangmmm/agent-call-probe.git
-cd agent-call-probe
+git clone https://github.com/yangmmm/agent-call-probe.git parallel-tool-call-paradox
+cd parallel-tool-call-paradox
 
 # 1. Run bundled unit & CLI tests
 python3 -m unittest discover -s tests -v

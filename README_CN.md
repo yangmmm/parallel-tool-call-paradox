@@ -1,16 +1,18 @@
-# agent-call-probe
+# Parallel Tool Calls ≠ Faster Agents
 
-**在推理型 Agent 中，合并工具调用一定会更快吗？**
+**并行调用工具，Agent 未必更快。**
 
 [English](README.md) | [中文说明](README_CN.md)
 
-`agent-call-probe` 是一个**单文件、零第三方依赖**（仅用 Python 3.9+ 标准库）的命令行工具与 Python 库，用于在推理型 Agent（Reasoning Agent）上线新策略前，对任意**基线策略 A vs 候选策略 B**做配对实测、四分项耗时拆账与上线拍板，例如：
+在一轮中并行调用多个工具，可以减少与模型往返的次数。但如果模型单轮思考更久、多调了不必要的工具，或在出错后反复重试，省下的时间就可能被抵消，端到端时延甚至会上升。即使任务最终通过，重试也可能掩盖首轮通过率的下降。
 
-- **LLM 调用压缩**：串行单步 ReAct（`step_by_step`） vs 鼓励单轮并发调多工具（`batched`）
-- **工具返回格式选型**：原始表格（`raw`） vs 精简 CSV（`compact`） vs 详尽 JSON（`verbose`）
-- **思考预算与模型替换**：高/低思考上限对比，或底层模型 A vs 模型 B 对比
+`parallel-tool-call-paradox` 是一个**单文件、零第三方依赖**的命令行工具与 Python 库（仅需 Python 3.9+ 标准库）。它对同一组任务的两种策略做配对比较，拆解各环节耗时，帮你在上线前判断新策略能否在保持通过率的同时降低端到端时延。
 
-当底层切换为开启 `<think>` 显式思考的推理模型后，把大模型调用次数砍掉一半**并不保证端到端一定更快或更准**：省下的调用固定开销可能被单轮思考暴涨吃光，也可能诱发盲目多查工具，或导致首轮一次做对率断崖下滑（靠后续报错重试掩盖）。本工具帮助你上线前用少量成对样本算清净账、拦住明显翻车方案。
+## 可以对比哪些策略
+
+- **工具调用方式** — 逐步串行调用（`step_by_step`）与单轮并行调用多个工具（`batched`）
+- **工具返回格式** — 原始表格（`raw`）、精简 CSV（`compact`）或详细 JSON（`verbose`）
+- **思考预算与模型选择** — 不同的思考上限或不同的底层模型
 
 ---
 
@@ -31,8 +33,8 @@
 ## 快速开始
 
 ```bash
-git clone https://github.com/yangmmm/agent-call-probe.git
-cd agent-call-probe
+git clone https://github.com/yangmmm/agent-call-probe.git parallel-tool-call-paradox
+cd parallel-tool-call-paradox
 
 # 1. 运行自带单元测试与 CLI 集成测试
 python3 -m unittest discover -s tests -v
