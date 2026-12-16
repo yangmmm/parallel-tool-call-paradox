@@ -33,7 +33,7 @@ Calling several tools in one turn can save round trips to the model. But a reaso
 ## Quick Start
 
 ```bash
-git clone https://github.com/yangmmm/agent-call-probe.git parallel-tool-call-paradox
+git clone https://github.com/yangmmm/parallel-tool-call-paradox.git
 cd parallel-tool-call-paradox
 
 # 1. Run bundled unit & CLI tests

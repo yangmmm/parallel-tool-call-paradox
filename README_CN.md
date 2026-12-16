@@ -33,7 +33,7 @@
 ## 快速开始
 
 ```bash
-git clone https://github.com/yangmmm/agent-call-probe.git parallel-tool-call-paradox
+git clone https://github.com/yangmmm/parallel-tool-call-paradox.git
 cd parallel-tool-call-paradox
 
 # 1. 运行自带单元测试与 CLI 集成测试
